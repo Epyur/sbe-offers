@@ -30,6 +30,12 @@
 только на `backend`: `offers-service/` (Go), `offers-bot/` (Node), `offers-app/`
 (Mini App). `main` — релизный срез без них.
 
+**Провайдер и модель по умолчанию:** во всех работах — провайдер `deepseek`,
+модель V4.1 (`deepseek/deepseek-flash`). Модели провайдера `alter` — только по
+необходимости для ревью; `deepseek` через `alter` не используем
+(`alter/deepseek-v4.1-flash` запрещён). Подробно — `plugins/AGENTS.md`,
+раздел «Провайдер и модель по умолчанию».
+
 СНАЧАЛА прочитай `HANDOFF.md` (верхний блок «0.11.14» и «Три точки сходятся»),
 затем `AGENTS.md` — «Purpose (current)» (Combat sheet) и «Gotchas» (две
 карточки-кэша, DOCX-кэш, разделы листка, список, окно выбора). Только потом код.

@@ -12,6 +12,11 @@ the clean release slice of the plugin code without the back ends (see the
 
 - Design: `docs/superpowers/specs/2026-10-26-sbe-offers-design.md` + the
   matching plan.
+- Development programme (2026-11-26, internal, Russian):
+  `docs/superpowers/specs/2026-11-26-sbe-offers-development-program.md` — three
+  waves built on the commercial service's feedback (letter 3_7): faster/shorter
+  offer, ЕКН as the data language, price of the decision (discount rules, ФРД,
+  НСТ). It also maps what is ALREADY done against that feedback.
 - Materials/systems: `docs/superpowers/specs/2026-10-30-sbe-offers-materials-systems-design.md`.
 - Context-first bot and composable form:
   `docs/superpowers/specs/2026-11-01-sbe-offers-context-first-and-form-blocks-design.md`.
