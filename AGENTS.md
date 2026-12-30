@@ -1174,6 +1174,57 @@ migrated).
 `docs/superpowers/plans/2026-11-14-sbe-offers-content-sections-START-HERE.md`,
 section «Что не работает (открытие нового контекста)».**
 
+## История работ
+
+### 2026-12-30 — E1: MCP client for `fetch_url` / `parse_file` (Phase 3 unified MCP, `offers-service`)
+
+- **Why / spec:** `docs/superpowers/specs/2026-12-30-sbe-unified-mcp-design.md`
+  §6.6, §8 «Фаза 3»; plan
+  `docs/superpowers/plans/2026-12-30-sbe-unified-mcp-phase3-plan.md` §1.7,
+  §3 E1, §8 decision 3. Owner decision 2026-12-30: `agent_fetch_url` always
+  through MCP; `agent_parse_file` through MCP for files ≤ 700 KiB
+  (`content_base64`), bigger files stay on `/internal/agent/file/parse`;
+  `agentservice_client.go` stays for `Render`, large files and rollback.
+- **Done:** new `offers-service/gateway_mcp_client.go` — stateless JSON-RPC
+  MCP client (`initialize` once, `tools/call`, 60 s timeout, response ≤ 4 MiB,
+  SSE fallback, `isError` parsed as `code: message`, `truncated`/`full_size`
+  tolerated); service JWT via existing `fetchServiceToken(..., "gateway", ...)`
+  (`POST /internal/service-token` with `X-Service-Secret:
+  OFFERS_SERVICE_SECRET`), cached to `exp-30s` or `now+4m`, one token
+  reset/retry on 401; `X-Actor-Email` = manager email from `agentEnv.Email`
+  (trim/lower, `validEmailLike`, else omitted); secrets/JWT redacted from
+  errors, not logged. `agenttools_impl.go`: `toolFetchURL` uses MCP when
+  `OFFERS_AGENT_MCP_ENABLED` != `"false"` and secret is set, else legacy
+  `AgentServiceClient.Fetch`; `toolParseFile` uses MCP only when enabled and
+  `len(data) <= gatewayMCPParseMaxBytes` (700 KiB,
+  `gateway-service/tools_agent.go:214`), otherwise legacy multipart parse;
+  `compactFetchView`/`env.noteRead`/`parseFileResult` unchanged.
+  `agentservice_client.go`, `agentapi.go`, `agentloop.go`, tool names,
+  descriptions and the other 16 tools untouched.
+- **Env:** `GATEWAY_MCP_URL` (default `http://gateway:3000/api/gateway/mcp`;
+  empty/invalid → default), `OFFERS_AGENT_MCP_ENABLED` (default on; `"false"`
+  → legacy path), existing `AUTH_SERVICE_URL` + `OFFERS_SERVICE_SECRET` (no
+  new secret). Compose/`.env` for `offers` — external window F1
+  (`sbe-core/docker`), not done here.
+- **Tests:** `gateway_mcp_client_test.go` (fake auth + fake MCP via httptest:
+  fetch ok/headers/args/cache/initialize once, parse base64 round-trip and
+  >700 KiB refusal, `isError`, 401 refresh once + double 401, not
+  configured/flag off/default URL/bad email, timeout, no token/secret in
+  errors/logs); `agenttools_step4_test.go` (`TestFetchUsesGatewayMCP`,
+  `TestParseUsesGatewayMCPForSmallAndLegacyForLarge`,
+  `TestFetchLegacyWhenFlagOff`; existing refusal/legacy tests isolated from new
+  env). Checks: `gofmt -l .` empty, `go vet ./...`, `go test ./... -count=1`,
+  `go build ./...` green; `node ../scripts/check_offers_openapi.mjs` 128/128,
+  `node ../scripts/check_agent_engine.mjs` green; `git diff --check` clean;
+  bot `typecheck` 0, 231 tests.
+- **Rollback:** `OFFERS_AGENT_MCP_ENABLED=false` in `offers` env → both tools
+  use the previous `/internal/agent/*` path without touching other services;
+  full rollback — revert commit / restore `offers-service` from backup and
+  rebuild `offers`. No schema/API changes.
+- **Not checked / not done:** live smoke from the `offers` container against
+  the real gateway (needs W1/W2 deployed; plan E1 Step 7) — not run; compose
+  env — F1 external; commit/push/deploy — on owner command.
+
 ## Purpose (current)
 
 The catalogue split into two entities on 2026-10-31 and the sections were
@@ -1469,7 +1520,13 @@ override, menu, both lists, the bot's own list rendering).
 `LLM_SERVICE_URL`, `LLM_SERVICE_SECRET`, `AGENT_SERVICE_URL` (default
 `http://agent:3000`), `AGENT_INTERNAL_SECRET` (secret of the agent-service
 `/internal/agent/*` routes — **not** `AGENT_SERVICE_SECRET`; empty means «not
-configured» and the tools refuse instead of returning empty).
+configured» and the tools refuse instead of returning empty),
+`GATEWAY_MCP_URL` (default `http://gateway:3000/api/gateway/mcp`; empty/invalid
+falls back to the default), `OFFERS_AGENT_MCP_ENABLED` (default on; `"false"`
+returns `fetch_url`/`parse_file` to the previous `/internal/agent/*` path).
+The MCP path authenticates with the existing `OFFERS_SERVICE_SECRET` via
+`auth-service POST /internal/service-token` (`target_app_id="gateway"`), so no
+new secret is required.
 Bot: `TELEGRAM_SOCKS_PROXY`, `OFFERS_API_URL`, `OFFERS_BOT_SECRET`,
 `OFFERS_BOT_RATE_LIMIT`, `VERIFY_PORT`, `OFFERS_APP_URL` (optional — the Mini
 App address for the `web_app` buttons; empty means the production
