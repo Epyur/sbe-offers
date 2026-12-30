@@ -1221,9 +1221,49 @@ section «Что не работает (открытие нового конте
   use the previous `/internal/agent/*` path without touching other services;
   full rollback — revert commit / restore `offers-service` from backup and
   rebuild `offers`. No schema/API changes.
-- **Not checked / not done:** live smoke from the `offers` container against
-  the real gateway (needs W1/W2 deployed; plan E1 Step 7) — not run; compose
-  env — F1 external; commit/push/deploy — on owner command.
+- **Not checked / not done (before deploy):** live smoke from the `offers`
+  container against the real gateway (needs W1/W2 deployed; plan E1 Step 7);
+  compose env — F1 external; commit/push/deploy — on owner command.
+- **Deployed 2026-12-30 (owner command, W4):**
+  - Commits `backend` (pushed `origin/backend`, `3444b81..94b54a8`):
+    `37e889b` MCP client + tests, `8b71645` `fetch_url`/`parse_file`
+    integration + tests, `94b54a8` AGENTS entry.
+  - Backup `/root/backups/offers-phase3-20261230/`: `offers-service/` before
+    change, `image-before.txt` `sha256:287e1891d77b…`, `ps-before.txt`,
+    `offers-service-phase3-20261230.tar`; `image-after.txt`
+    `sha256:8ccc31e71ba798…`.
+  - Delivery: `git -c core.autocrlf=false archive 94b54a8:offers-service` →
+    `/tmp/offers-phase3-staging` → `/opt/mailers/offers-service/`; sha256 of
+    `gateway_mcp_client.go` (`7d71b35f…`), `gateway_mcp_client_test.go`
+    (`a554051f…`), `agenttools_impl.go` (`85a49049…`),
+    `agenttools_step4_test.go` (`b4a0fe67…`) match local; compose/`.env`/Caddy
+    untouched. `docker compose config -q` OK;
+    `docker compose up -d --build --no-deps offers` rebuilt image and
+    recreated only `mailers-offers-1` (`Created`
+    `2026-12-30T18:06:15Z`, id `acaf918a4f1a`, old id `67706cb72a25`); other
+    containers unchanged.
+  - Checks: external `GET https://epyur.fvds.ru/api/offers/health` → 200;
+    `/api/offers/form` without token → 401; `POST
+    /api/offers/bot/agent/message` without secret → 401; container env
+    `GATEWAY_MCP_URL=http://gateway:3000/api/gateway/mcp`,
+    `OFFERS_AGENT_MCP_ENABLED=true`,
+    `AUTH_SERVICE_URL=http://auth-service:3000`; gateway
+    `/api/gateway/health` reachable from `offers`; logs — 5 lines (startup +
+    auth rejects), 0 matches `panic|fatal|error|Bearer|eyJ|OFFERS_SERVICE_SECRET`.
+  - Live MCP smoke from inside `offers` with its own env/secret (no user
+    input, no Telegram/offer/doc side effects): `/internal/service-token` OK,
+    `initialize` OK, `tools/list` contains `agent_fetch_url` and
+    `agent_parse_file`, `tools/call agent_fetch_url` on
+    `https://example.com` → JSON `status:200`, `tools/call agent_parse_file`
+    on `smoke.json` (`{"ok":true}`) → `{kind:"json",data:{ok:true}}`; token and
+    secrets not printed. **Not verified:** a full `offers` tool call through
+    the bot/agent turn with a real manager/LLM (no safe trigger without user
+    input) — covered by unit tests instead.
+  - Rollback: set `OFFERS_AGENT_MCP_ENABLED=false` in server compose/env and
+    recreate `offers`, or restore `/opt/mailers/offers-service` from
+    `/root/backups/offers-phase3-20261230/offers-service` and run
+    `cd /opt/mailers && docker compose up -d --build --no-deps offers`
+    (previous image `sha256:287e1891d77b…`).
 
 ## Purpose (current)
 
