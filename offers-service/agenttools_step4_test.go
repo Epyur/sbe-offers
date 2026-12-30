@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -49,6 +50,9 @@ func TestAgentToolsAfterStep4(t *testing.T) {
 func TestFetchAndParseRefuseWithoutAgentService(t *testing.T) {
 	t.Setenv("AGENT_SERVICE_URL", "")
 	t.Setenv("AGENT_INTERNAL_SECRET", "")
+	t.Setenv("OFFERS_SERVICE_SECRET", "")
+	t.Setenv("OFFERS_AGENT_MCP_ENABLED", "")
+	t.Setenv("GATEWAY_MCP_URL", "")
 	server := &Server{}
 
 	env := &agentEnv{Ctx: context.Background(), Server: server, Attachments: []agentAttachment{{Name: "a.docx", Data: []byte("x")}}}
@@ -105,6 +109,7 @@ func TestFetchAndParseWithStub(t *testing.T) {
 	defer stub.Close()
 	t.Setenv("AGENT_SERVICE_URL", stub.URL)
 	t.Setenv("AGENT_INTERNAL_SECRET", "test-agent-secret")
+	t.Setenv("OFFERS_AGENT_MCP_ENABLED", "false")
 	server := &Server{}
 
 	env := &agentEnv{
@@ -132,6 +137,180 @@ func TestFetchAndParseWithStub(t *testing.T) {
 	}
 	if text, _ := parsed.Data.(map[string]any)["text"].(string); text != "Протокол испытаний" {
 		t.Fatalf("текст файла не дошёл: %q", text)
+	}
+}
+
+// MCP-путь даёт те же инструменты без AGENT_INTERNAL_SECRET: `fetch_url` идёт
+// через шлюз, менеджер уходит в X-Actor-Email, ответ разбирается как раньше.
+func TestFetchUsesGatewayMCP(t *testing.T) {
+	fake := newFakeGatewayMCP(t, fakeMCPOptions{
+		toolResult: func(name string, args map[string]any, auth string) map[string]any {
+			if name != "agent_fetch_url" {
+				return mcpErrorResult("not_found", "не тот инструмент: "+name)
+			}
+			return mcpTextResult(`{"status":200,"content_type":"text/html; charset=utf-8","text":"<html><body><p>MCP страница</p></body></html>"}`)
+		},
+	})
+	fake.setEnv(t)
+	t.Setenv("AGENT_INTERNAL_SECRET", "")
+	server := &Server{}
+	env := &agentEnv{Ctx: context.Background(), Server: server, Email: "manager@tn.ru"}
+	result, err := server.agentTools()["fetch_url"].Run(context.Background(), env, map[string]any{"url": "https://example.com/mcp"})
+	if err != nil || !result.OK {
+		t.Fatalf("fetch_url через MCP: %+v err=%v", result, err)
+	}
+	view, _ := result.Data.(map[string]any)["view"].(string)
+	if !strings.Contains(view, "MCP страница") {
+		t.Fatalf("компактный вид не содержит текст MCP-страницы: %q", view)
+	}
+	tools := fake.toolRecords()
+	if len(tools) != 1 || tools[0].Tool != "agent_fetch_url" {
+		t.Fatalf("ждали один вызов agent_fetch_url, получили %+v", tools)
+	}
+	if tools[0].Actor != "manager@tn.ru" {
+		t.Fatalf("X-Actor-Email = %q", tools[0].Actor)
+	}
+}
+
+// Файл ≤ 700 КиБ идёт `agent_parse_file` через MCP; больше — прежним
+// multipart-путём `/internal/agent/file/parse`. Пути не смешиваются.
+func TestParseUsesGatewayMCPForSmallAndLegacyForLarge(t *testing.T) {
+	small := []byte("small file bytes")
+	fake := newFakeGatewayMCP(t, fakeMCPOptions{
+		toolResult: func(name string, args map[string]any, auth string) map[string]any {
+			if name != "agent_parse_file" {
+				return mcpErrorResult("not_found", "не тот инструмент: "+name)
+			}
+			return mcpTextResult(`{"kind":"docx","text":"Текст из MCP"}`)
+		},
+	})
+	fake.setEnv(t)
+
+	var legacyCalls atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/agent/file/parse", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Service-Secret") != "test-agent-secret" {
+			http.Error(w, `{"error":"bad service secret"}`, http.StatusForbidden)
+			return
+		}
+		legacyCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"docx","text":"Текст из legacy"}`))
+	})
+	legacy := httptest.NewServer(mux)
+	defer legacy.Close()
+	t.Setenv("AGENT_SERVICE_URL", legacy.URL)
+	t.Setenv("AGENT_INTERNAL_SECRET", "test-agent-secret")
+
+	server := &Server{}
+	env := &agentEnv{
+		Ctx:         context.Background(),
+		Server:      server,
+		Email:       "manager@tn.ru",
+		Attachments: []agentAttachment{{Name: "small.docx", Data: small}},
+	}
+	parsed, err := server.agentTools()["parse_file"].Run(context.Background(), env, map[string]any{})
+	if err != nil || !parsed.OK {
+		t.Fatalf("parse_file малого файла через MCP: %+v err=%v", parsed, err)
+	}
+	if text, _ := parsed.Data.(map[string]any)["text"].(string); text != "Текст из MCP" {
+		t.Fatalf("малый файл должен идти через MCP, текст = %q", text)
+	}
+	if got := legacyCalls.Load(); got != 0 {
+		t.Fatalf("малый файл не должен ходить в legacy, вызовов = %d", got)
+	}
+	tools := fake.toolRecords()
+	if len(tools) != 1 || tools[0].Tool != "agent_parse_file" {
+		t.Fatalf("ждали один вызов agent_parse_file: %+v", tools)
+	}
+	if tools[0].Args["file_name"] != "small.docx" {
+		t.Fatalf("file_name = %#v", tools[0].Args["file_name"])
+	}
+	encoded, _ := tools[0].Args["content_base64"].(string)
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || string(decoded) != string(small) {
+		t.Fatalf("content_base64 не равен файлу: err=%v, %q", err, decoded)
+	}
+
+	large := make([]byte, gatewayMCPParseMaxBytes+1)
+	env.Attachments = []agentAttachment{{Name: "big.docx", Data: large}}
+	parsed, err = server.agentTools()["parse_file"].Run(context.Background(), env, map[string]any{})
+	if err != nil || !parsed.OK {
+		t.Fatalf("parse_file большого файла legacy: %+v err=%v", parsed, err)
+	}
+	if text, _ := parsed.Data.(map[string]any)["text"].(string); text != "Текст из legacy" {
+		t.Fatalf("большой файл должен идти прежним путём, текст = %q", text)
+	}
+	if got := legacyCalls.Load(); got != 1 {
+		t.Fatalf("большой файл должен дать ровно один вызов legacy, получили %d", got)
+	}
+	if got := len(fake.toolRecords()); got != 1 {
+		t.Fatalf("большой файл не должен уходить в MCP, tools/call = %d", got)
+	}
+}
+
+// Флаг OFFERS_AGENT_MCP_ENABLED=false возвращает оба инструмента на прежний
+// путь `/internal/agent/*`; шлюз не вызывается вовсе.
+func TestFetchLegacyWhenFlagOff(t *testing.T) {
+	fake := newFakeGatewayMCP(t, fakeMCPOptions{
+		toolResult: func(name string, args map[string]any, auth string) map[string]any {
+			return mcpErrorResult("internal", "MCP не должен вызываться при выключенном флаге")
+		},
+	})
+	fake.setEnv(t)
+	t.Setenv("OFFERS_AGENT_MCP_ENABLED", "false")
+
+	var fetchCalls, parseCalls atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/agent/fetch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Service-Secret") != "test-agent-secret" {
+			http.Error(w, `{"error":"bad service secret"}`, http.StatusForbidden)
+			return
+		}
+		fetchCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":200,"content_type":"text/html","text":"<html><body>legacy страница</body></html>"}`))
+	})
+	mux.HandleFunc("/internal/agent/file/parse", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Service-Secret") != "test-agent-secret" {
+			http.Error(w, `{"error":"bad service secret"}`, http.StatusForbidden)
+			return
+		}
+		parseCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"docx","text":"legacy файл"}`))
+	})
+	legacy := httptest.NewServer(mux)
+	defer legacy.Close()
+	t.Setenv("AGENT_SERVICE_URL", legacy.URL)
+	t.Setenv("AGENT_INTERNAL_SECRET", "test-agent-secret")
+
+	server := &Server{}
+	env := &agentEnv{
+		Ctx:         context.Background(),
+		Server:      server,
+		Email:       "manager@tn.ru",
+		Attachments: []agentAttachment{{Name: "a.docx", Data: []byte("x")}},
+	}
+	fetched, err := server.agentTools()["fetch_url"].Run(context.Background(), env, map[string]any{"url": "https://example.com/legacy"})
+	if err != nil || !fetched.OK {
+		t.Fatalf("fetch_url legacy: %+v err=%v", fetched, err)
+	}
+	if view, _ := fetched.Data.(map[string]any)["view"].(string); !strings.Contains(view, "legacy страница") {
+		t.Fatalf("legacy-ответ не дошёл: %q", view)
+	}
+	parsed, err := server.agentTools()["parse_file"].Run(context.Background(), env, map[string]any{})
+	if err != nil || !parsed.OK {
+		t.Fatalf("parse_file legacy: %+v err=%v", parsed, err)
+	}
+	if text, _ := parsed.Data.(map[string]any)["text"].(string); text != "legacy файл" {
+		t.Fatalf("legacy-разбор не дошёл: %q", text)
+	}
+	if fetchCalls.Load() != 1 || parseCalls.Load() != 1 {
+		t.Fatalf("ждали по одному вызову legacy: fetch=%d parse=%d", fetchCalls.Load(), parseCalls.Load())
+	}
+	if fake.authCount() != 0 || len(fake.recordsCopy()) != 0 {
+		t.Fatalf("при выключенном флаге MCP не должен вызываться: auth=%d records=%d", fake.authCount(), len(fake.recordsCopy()))
 	}
 }
 

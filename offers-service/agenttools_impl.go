@@ -492,18 +492,29 @@ func (s *Server) toolFetchURL() agentToolSpec {
 			if rawURL == "" {
 				return errTool("нужен аргумент url — ссылка, которую назвал менеджер")
 			}
-			client := NewAgentServiceClient()
-			if !client.configured() {
-				return errTool("сервис агента не настроен: чтение ссылок через помощника недоступно")
-			}
-			result, err := client.Fetch(ctx, AgentFetchRequest{
+			fetchReq := AgentFetchRequest{
 				Method:    argString(args, "method"),
 				URL:       rawURL,
 				Body:      argString(args, "body"),
 				TimeoutMs: int(argInt(args, "timeout_ms")),
-			})
+			}
+			// Фаза 3 единого MCP (2026-12-30): ссылка читается всегда через шлюз
+			// (`agent_fetch_url`); прежний `/internal/agent/fetch` — только откат
+			// по OFFERS_AGENT_MCP_ENABLED=false или без настроенного шлюза.
+			mcpClient := NewGatewayMCPClient(env.Email)
+			var result AgentFetchResult
+			var err error
+			if mcpClient.enabled() {
+				result, err = mcpClient.Fetch(ctx, fetchReq)
+			} else {
+				client := NewAgentServiceClient()
+				if !client.configured() {
+					return errTool("сервис агента не настроен: чтение ссылок через помощника недоступно")
+				}
+				result, err = client.Fetch(ctx, fetchReq)
+			}
 			if err != nil {
-				return errTool("по ссылке не удалось прочитать: %v", err)
+				return errTool("не удалось получить страницу: %v", err)
 			}
 			view := compactFetchView(result)
 			// Прочитанное запоминается в ходе: `remember_sheet_fact` берёт текст
@@ -548,11 +559,22 @@ func (s *Server) toolParseFile() agentToolSpec {
 				return errTool("%s", errMsg)
 			}
 			_ = ok
-			client := NewAgentServiceClient()
-			if !client.configured() {
-				return errTool("сервис агента не настроен: разбор файлов через помощника недоступен")
+			// Фаза 3 единого MCP (2026-12-30): файлы ≤ 700 КиБ — через шлюз
+			// (`agent_parse_file` с content_base64); больше — прежний multipart
+			// `/internal/agent/file/parse` (предел тела MCP ≤ 1 МиБ); при
+			// OFFERS_AGENT_MCP_ENABLED=false — всегда прежний путь.
+			mcpClient := NewGatewayMCPClient(env.Email)
+			var result AgentParseResult
+			var err error
+			if mcpClient.enabled() && len(attachment.Data) <= gatewayMCPParseMaxBytes {
+				result, err = mcpClient.ParseFile(ctx, attachment.Name, attachment.Data)
+			} else {
+				client := NewAgentServiceClient()
+				if !client.configured() {
+					return errTool("сервис агента не настроен: разбор файлов через помощника недоступен")
+				}
+				result, err = client.ParseFile(ctx, attachment.Name, attachment.Data)
 			}
-			result, err := client.ParseFile(ctx, attachment.Name, attachment.Data)
 			if err != nil {
 				return errTool("файл «%s» не удалось разобрать: %v", attachment.Name, err)
 			}
